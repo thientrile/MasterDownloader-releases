@@ -1152,15 +1152,17 @@ class MasterDownloader:
         )
         lines = []
         assert process.stdout is not None
+        # msToken/X-Bogus trong URL loi la token phien, khong in ra log
+        redact = lambda l: re.sub(r"(msToken|X-Bogus|X-Gnarly)=[^&\s']+", r"\1=***", l)
         for line in process.stdout:
-            # msToken/X-Bogus trong URL loi la token phien, khong in ra log
-            line = re.sub(r"(msToken|X-Bogus|X-Gnarly)=[^&\s']+", r"\1=***", line.rstrip())
+            line = line.rstrip()
             if not line:
                 continue
+            # Giu dong goc: che do MP3 doc duong dan file tu day
             lines.append(line)
-            print(line)
+            print(redact(line))
             if progress_callback:
-                progress_callback("Running", line[-160:])
+                progress_callback("Running", redact(line)[-160:])
         process.stdout.close()
         code = process.wait()
         # Theo che do luc dung lenh, khong theo cai dat hien tai: nguoi dung co the bat/tat giua luot tai
@@ -1168,7 +1170,7 @@ class MasterDownloader:
             errors = self._convert_videos_to_mp3(lines)
             if errors:
                 code, lines = code or 1, lines + errors
-        return code, lines
+        return code, [redact(l) for l in lines]
 
     def _convert_videos_to_mp3(self, lines):
         """Che do MP3: doi video gallery-dl vua tai (dong output la duong dan file) sang mp3."""
@@ -1370,8 +1372,9 @@ class MasterDownloader:
         try:
             code, lines, retry_urls, trail = self._run_tiktok_gallerydl(
                 cmd, url, progress_callback, cookie_args=["--cookies", cookie_file] if cookie_file else [])
-            # trail: chuoi du phong 403 da thu ca buoc khong cookie
-            if cookie_file and not trail and self._tiktok_gallerydl_failed(lines):
+            # Chuoi du phong 403 co the da thu buoc khong cookie: khong chay lai lan nua
+            if (cookie_file and "không gửi TikTok Cookie đã lưu" not in trail
+                    and self._tiktok_gallerydl_failed(lines)):
                 # Cookie da luu co the het han/hong: TikTok tra rong. Thu lai khong cookie.
                 print(f"{Fore.YELLOW}⚠️  TikTok loi khi dung cookie da luu, thu lai khong cookie...")
                 retry = self._run_tiktok_gallerydl(cmd, url, progress_callback)

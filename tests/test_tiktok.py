@@ -477,6 +477,24 @@ class ProfileFlowTest(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
         self.assertFalse(os.path.exists(legacy))
 
+    def test_early_fallback_with_empty_list_still_retries_without_cookie(self):
+        # Review #11: buoc 2 (con cookie) het 403 nhung danh sach rong -> van thu khong cookie
+        self.dl.get_manual_cookie = lambda platform: "msToken=x; sessionid=y"
+        empty = [self.PAGE1, f"[tiktok][warning] {self.POSTS}: could not extract any posts for this user",
+                 self.NONE_LEFT, self.NO_RESULTS]
+        self._download_403([(4, [self.PROFILE_403]), (0, empty), (0, ["ok"], ["1_01 x.jpg"]), (0, ["ok"])])
+        self.assertNotIn("--cookies", self.gdl_calls[2])
+        self.assertEqual(self.progress[-1][0], "100%")
+
+    def test_mp3_mode_converts_files_whose_name_looks_like_a_token(self):
+        # Review #11: che token chi o log, duong dan file cho MP3 giu nguyen
+        self.dl.audio_only = True
+        path = os.path.join(self.tmp.name, "1 - msToken=abc.mp4")
+        open(path, "w").close()
+        with mock.patch.object(self.dl, "_convert_videos_to_mp3", return_value=[]) as conv:
+            self.dl._run_gallerydl([sys.executable, "-c", f"print({path!r})", "extension in (x)"])
+        self.assertEqual(conv.call_args.args[0], [path])
+
     def test_gallerydl_log_hides_session_tokens(self):
         self.dl.audio_only = False
         line = "https://www.tiktok.com/api/x?msToken=abc&X-Bogus=def&a=1"
