@@ -9,6 +9,7 @@ import errno
 import threading
 import subprocess
 import shutil
+import glob
 import tempfile
 import hashlib
 from urllib.parse import unquote, urlparse
@@ -947,6 +948,13 @@ class MasterDownloader:
             return None
         # Ban cu ghi cookie dang chu thuong vao file co dinh nay va khong xoa
         self._remove_temp_file(os.path.join(self.data_dir, "temp_cookies.txt"))
+        # File cua luot tai bi tat giua chung; cu hon 1 gio de khong xoa file cua luot dang chay song song
+        for old in glob.glob(os.path.join(self.data_dir, "cookies_*.txt")):
+            try:
+                if time.time() - os.path.getmtime(old) > 3600:
+                    os.remove(old)
+            except OSError:
+                pass
         try:
             fd, temp_file = tempfile.mkstemp(prefix="cookies_", suffix=".txt", dir=self.data_dir)
         except OSError as e:
@@ -1029,7 +1037,7 @@ class MasterDownloader:
             ydl_opts_base['match_filter'] = self._skip_tiktok_photo_post
 
         print(f"{Fore.CYAN}🚀 Dang quet TikTok cua: {username}")
-        video_code = 1
+        video_errors = None
         if progress_callback: progress_callback("0%", "Đang lấy thông tin...")
 
         manual_cookie = self.get_manual_cookie("tiktok")
@@ -1060,8 +1068,8 @@ class MasterDownloader:
                         print(f"{Fore.CYAN}ℹ️  Dang thu lay cookie tu Edge...")
                 
                     with self._prepare_yt_dlp(opts, f"TikTok {username}") as ydl:
-                        # ignoreerrors: yt-dlp khong nem loi ma tra ma khac 0
-                        video_code = ydl.download(candidate_urls)
+                        video_errors = self._collect_ydl_errors(ydl)
+                        ydl.download(candidate_urls)
                 
                     # Neu chay OK ma khong loi thi thoat vong lap chien luoc
                     break 
@@ -1092,7 +1100,20 @@ class MasterDownloader:
             self._remove_temp_file(temp_cookie_path)
 
         if kind == "profile":
-            self._download_tiktok_profile_extras(url, folder, progress_callback, video_ok=not video_code)
+            self._download_tiktok_profile_extras(url, folder, progress_callback, video_ok=video_errors == [])
+
+    @staticmethod
+    def _collect_ydl_errors(ydl):
+        """Gom loi that cua yt-dlp. ignoreerrors: retcode thanh 1 ca khi bai anh bao
+        'No video formats found' (yt-dlp bao truoc khi goi match_filter), nen khong dung retcode."""
+        errors, trouble = [], ydl.trouble
+
+        def collect(message=None, tb=None, is_error=True):
+            if is_error and "No video formats found" not in str(message):
+                errors.append(message)
+            return trouble(message, tb, is_error)
+        ydl.trouble = collect
+        return errors
 
     @staticmethod
     def _skip_tiktok_photo_post(info, incomplete=False):
@@ -1300,6 +1321,9 @@ class MasterDownloader:
             # shortcut: goi ham noi bo cua gallery-dl (no giai duoc thu thach JS cua TikTok);
             # gallery-dl doi ten ham thi tra None va van bao "co the dang chan" nhu truoc
             config.set(("extractor",), "browser", "chrome")
+            # Mac dinh 4 lan thu lai, moi lan ngu 30s: chi goi khi TikTok co the dang chan, khong de treo
+            config.set(("extractor",), "retries", 0)
+            config.set(("extractor",), "timeout", 10)
             ex = extractor.find(f"https://www.tiktok.com/@{username}/avatar")
             ex.initialize()
             return int(ex._extract_rehydration_data_user(f"https://www.tiktok.com/@{username}", ("userInfo", "stats"))["videoCount"])
@@ -1466,7 +1490,6 @@ class MasterDownloader:
         archive = self._archive_path(folder, "instagram", safe_name, "ydl")
         self._merge_archive_once(os.path.join(self.archive_dir, f"instagram_ytdlp_{safe_name}.txt"), archive)
         manual_cookie = self.get_manual_cookie("instagram")
-        temp_cookie_path = self._create_temp_cookie_file(manual_cookie, domain=".instagram.com") if manual_cookie else None
         url_kind = self._instagram_url_kind(url)
 
         ydl_opts_base = {
@@ -1490,6 +1513,7 @@ class MasterDownloader:
             ],
         }
 
+        temp_cookie_path = self._create_temp_cookie_file(manual_cookie, domain=".instagram.com") if manual_cookie else None
         strategies = []
         if temp_cookie_path:
             strategies.append(("Manual Cookie", {'cookiefile': temp_cookie_path}))
@@ -1553,7 +1577,6 @@ class MasterDownloader:
         archive_path = os.path.join(folder, f".masterdownloader_instagram_gallerydl_{safe_target}.sqlite3")
 
         manual_cookie = self.get_manual_cookie("instagram")
-        cookie_file = self._write_gallerydl_cookie_file(manual_cookie) if manual_cookie else None
 
         include_modes = {
             "profile": "posts,reels,tagged,stories,highlights",
@@ -1561,9 +1584,6 @@ class MasterDownloader:
             "highlight": "highlights",
             "post": "posts",
         }.get(url_kind, "posts,reels,tagged,stories,highlights")
-        if not cookie_file:
-            print(f"{Fore.YELLOW}⚠️  Khong co Instagram Cookie. gallery-dl van se thu tai, nhung profile/private/stories co the bi han che.")
-
         cmd = [
             *self._gallerydl_cmd(),
             "--config-ignore",
@@ -1587,14 +1607,19 @@ class MasterDownloader:
 
         if self.ig_max_posts and url_kind == "profile":
             cmd.extend(["-o", f"extractor.instagram.max-posts={self.ig_max_posts}"])
-        if cookie_file:
-            cmd.extend(["--cookies", cookie_file])
-        cmd.append(url)
 
         print(f"{Fore.CYAN}📸 IG v2 engine: gallery-dl")
         print(f"{Fore.CYAN}📜 History File: {archive_path}")
         if progress_callback:
             progress_callback("0%", "Instagram v2 gallery-dl đang tải...")
+
+        # Tao file cookie ngay truoc try de khong de sot file khi cac buoc tren nem loi
+        cookie_file = self._write_gallerydl_cookie_file(manual_cookie) if manual_cookie else None
+        if cookie_file:
+            cmd.extend(["--cookies", cookie_file])
+        else:
+            print(f"{Fore.YELLOW}⚠️  Khong co Instagram Cookie. gallery-dl van se thu tai, nhung profile/private/stories co the bi han che.")
+        cmd.append(url)
 
         try:
             code, lines = self._run_gallerydl(cmd, progress_callback)

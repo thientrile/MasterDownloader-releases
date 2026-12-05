@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -183,13 +184,21 @@ class ProfileFlowTest(unittest.TestCase):
     NONE_LEFT = "[tiktok][warning] Could not extract any posts from TikTok user linhpntt, try extracting post information using yt-dlp with the -o ytdl=true argument"
     NO_RESULTS = f"[tiktok][info] No results for {POSTS}"
 
-    def _download(self, runs, ydl_code=0):
+    def _download(self, runs, ydl_errors=()):
         # yt-dlp mock khong goi match_filter: ban that co the loi o bai anh truoc khi loc
         ydl_calls, gdl_calls, progress = [], [], []
 
         def fake_prepare(opts, label):
             ydl = mock.MagicMock()
-            ydl.__enter__.return_value.download.side_effect = lambda urls: ydl_calls.append((opts, urls)) or ydl_code
+            inner = ydl.__enter__.return_value
+
+            def download(urls):
+                # Nhu yt-dlp that voi ignoreerrors: moi loi qua trouble(), retcode 1 neu co loi
+                ydl_calls.append((opts, urls))
+                for err in ydl_errors:
+                    inner.trouble(f"ERROR: {err}")
+                return int(bool(ydl_errors))
+            inner.download.side_effect = download
             return ydl
 
         def fake_run(cmd, progress_callback=None):
@@ -437,21 +446,46 @@ class ProfileFlowTest(unittest.TestCase):
         empty = [self.PAGE1, f"[tiktok][warning] {self.POSTS}: could not extract any posts for this user",
                  self.NONE_LEFT, self.NO_RESULTS]
         no_story = "[tiktok][info] No results for https://www.tiktok.com/@linhpntt/stories"
-        self._download([(0, empty), (0, empty), (0, [no_story])], ydl_code=1)
+        self._download([(0, empty), (0, empty), (0, [no_story])],
+                       ydl_errors=["[TikTok] nabisayhiii: Unable to extract secondary user ID"])
         status, msg = self.progress[-1]
         self.assertEqual(status, "100%")
         self.assertIn("Không có bài công khai nào", msg)
         self.assertNotIn("Video", msg)
 
+    def test_photo_post_without_formats_is_not_a_video_error(self):
+        # yt-dlp that (@tiktok): bai anh bao "No video formats found!" truoc match_filter, retcode 1
+        self._download([(0, ["ok"]), (0, ["ok"])],
+                       ydl_errors=["[TikTok] 7301: No video formats found!; please report this issue"])
+        status, msg = self.progress[-1]
+        self.assertEqual(status, "100%")
+        self.assertIn("Đã tải xong video, bài ảnh và story", msg)
+
     def test_failed_videos_are_not_reported_as_downloaded(self):
         empty = [self.PAGE1, f"[tiktok][warning] {self.POSTS}: could not extract any posts for this user",
                  self.NONE_LEFT, self.NO_RESULTS]
         with self.assertRaises(RuntimeError) as ctx:
-            self._download([(0, empty), (0, ["ok"])], ydl_code=1)
+            self._download([(0, empty), (0, ["ok"])], ydl_errors=["[TikTok] 7300: HTTP Error 403: Forbidden"])
         msg = str(ctx.exception)
         self.assertNotIn("Video đã tải", msg)
         self.assertIn("Video: yt-dlp báo lỗi", msg)
         self.assertIn("không trả danh sách bài", msg)
+
+    def test_stale_cookie_files_from_killed_runs_are_removed(self):
+        stale, fresh = (os.path.join(self.tmp.name, f"cookies_{n}.txt") for n in ("old", "new"))
+        for path in (stale, fresh):
+            open(path, "w").close()
+        os.utime(stale, (time.time() - 7200,) * 2)
+        made = self.dl._create_temp_cookie_file("sessionid=y")
+        self.addCleanup(self.dl._remove_temp_file, made)
+        self.assertFalse(os.path.exists(stale))
+        self.assertTrue(os.path.exists(fresh))
+
+    def test_video_count_uses_gallerydl_internal_api(self):
+        # auto-patch nang gallery-dl hang tuan; ham noi bo doi ten thi so bai lang le thanh None
+        from gallery_dl import extractor
+        ex = extractor.find("https://www.tiktok.com/@a/avatar")
+        self.assertTrue(callable(getattr(ex, "_extract_rehydration_data_user", None)))
 
     def test_saved_cookie_file_is_private_per_run_and_removed(self):
         self.dl.get_manual_cookie = lambda platform: 'Cookie: sessionid="y"; _waftokenid=w; msToken=x'
