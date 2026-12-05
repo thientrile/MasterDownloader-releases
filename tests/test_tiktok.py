@@ -27,6 +27,9 @@ def make_downloader(root):
     dl.save_history = lambda: None
     dl.get_manual_cookie = lambda platform: None
     dl.archive_dir = root
+    dl.data_dir = root
+    # Khong goi mang: so bai cong khai khong doc duoc
+    dl._tiktok_video_count = lambda username: None
     return dl
 
 
@@ -180,18 +183,22 @@ class ProfileFlowTest(unittest.TestCase):
     NONE_LEFT = "[tiktok][warning] Could not extract any posts from TikTok user linhpntt, try extracting post information using yt-dlp with the -o ytdl=true argument"
     NO_RESULTS = f"[tiktok][info] No results for {POSTS}"
 
-    def _download(self, runs):
+    def _download(self, runs, ydl_code=0):
         # yt-dlp mock khong goi match_filter: ban that co the loi o bai anh truoc khi loc
         ydl_calls, gdl_calls, progress = [], [], []
 
         def fake_prepare(opts, label):
             ydl = mock.MagicMock()
-            ydl.__enter__.return_value.download.side_effect = lambda urls: ydl_calls.append((opts, urls))
+            ydl.__enter__.return_value.download.side_effect = lambda urls: ydl_calls.append((opts, urls)) or ydl_code
             return ydl
 
         def fake_run(cmd, progress_callback=None):
             gdl_calls.append(cmd)
-            return runs[len(gdl_calls) - 1]
+            run = runs[len(gdl_calls) - 1]
+            # Phan tu thu 3 (neu co): ten file gallery-dl tao ra trong lan chay nay
+            for name in (run[2] if len(run) > 2 else ()):
+                open(os.path.join(self.tmp.name, "linhpntt", name), "w").close()
+            return run[:2]
 
         with mock.patch.object(self.dl, "_prepare_yt_dlp", side_effect=fake_prepare), \
                 mock.patch.object(self.dl, "_run_gallerydl", side_effect=fake_run):
@@ -408,7 +415,73 @@ class ProfileFlowTest(unittest.TestCase):
         no_cookie = self.gdl_calls[3]
         self.assertNotIn("--cookies", no_cookie)
         self.assertIn("browser=chrome", no_cookie)
-        self.assertTrue(any("4 không gửi TikTok Cookie đã lưu: CHẠY ĐƯỢC" in m for _, m in self.progress))
+        self.assertTrue(any("4 không gửi TikTok Cookie đã lưu: CHẠY ĐƯỢC" in m and "hãy cập nhật cookie" in m
+                            for _, m in self.progress))
+
+    def test_every_fallback_403_with_exit_0_is_not_success(self):
+        # Log owner v1.0.4: trang ca nhan mo duoc nhung moi bai 403; gallery-dl ghi ][error] ma van thoat 0
+        self.dl.get_manual_cookie = lambda platform: "msToken=x; sessionid=y"
+        with self.assertRaises(RuntimeError) as ctx:
+            self._download_403([(0, [self.POST_403])] * 10)
+        msg = str(ctx.exception)
+        self.assertIn("TikTok chặn (403) mọi cách thử; chưa tải được bài ảnh/story nào, thử lại sau.", msg)
+        self.assertNotIn("Đã tải xong", " ".join(m for _, m in self.progress))
+        # Moi phan 4 cach + 1 lan chay lai tung bai, khong chay lai ca chuoi khong cookie
+        self.assertEqual(len(self.gdl_calls), 10)
+        self.assertNotIn("--cookies", self.gdl_calls[4])
+        self.assertIn("browser=chrome", self.gdl_calls[4])
+
+    def test_profile_without_public_posts_is_not_an_error(self):
+        # @nabisayhiii: trang mo duoc, videoCount=0; yt-dlp loi "Unable to extract secondary user ID"
+        self.dl._tiktok_video_count = lambda username: 0
+        empty = [self.PAGE1, f"[tiktok][warning] {self.POSTS}: could not extract any posts for this user",
+                 self.NONE_LEFT, self.NO_RESULTS]
+        no_story = "[tiktok][info] No results for https://www.tiktok.com/@linhpntt/stories"
+        self._download([(0, empty), (0, empty), (0, [no_story])], ydl_code=1)
+        status, msg = self.progress[-1]
+        self.assertEqual(status, "100%")
+        self.assertIn("Không có bài công khai nào", msg)
+        self.assertNotIn("Video", msg)
+
+    def test_failed_videos_are_not_reported_as_downloaded(self):
+        empty = [self.PAGE1, f"[tiktok][warning] {self.POSTS}: could not extract any posts for this user",
+                 self.NONE_LEFT, self.NO_RESULTS]
+        with self.assertRaises(RuntimeError) as ctx:
+            self._download([(0, empty), (0, ["ok"])], ydl_code=1)
+        msg = str(ctx.exception)
+        self.assertNotIn("Video đã tải", msg)
+        self.assertIn("Video: yt-dlp báo lỗi", msg)
+        self.assertIn("không trả danh sách bài", msg)
+
+    def test_saved_cookie_file_is_private_per_run_and_removed(self):
+        self.dl.get_manual_cookie = lambda platform: 'Cookie: sessionid="y"; _waftokenid=w; msToken=x'
+        legacy = os.path.join(self.tmp.name, "temp_cookies.txt")
+        open(legacy, "w").close()
+        seen = []
+
+        def fake_run(cmd, progress_callback=None):
+            path = cmd[cmd.index("--cookies") + 1]
+            with open(path) as f:
+                seen.append((path, os.stat(path).st_mode & 0o777, f.read(), cmd))
+            return 0, ["ok"]
+
+        with mock.patch.object(self.dl, "_run_gallerydl", side_effect=fake_run):
+            self.dl.download_tiktok_gallerydl("https://www.tiktok.com/@linhpntt/posts", "photos")
+        (path, mode, text, cmd), = seen
+        if os.name == "posix":
+            self.assertEqual(mode, 0o600)
+        self.assertIn("\tsessionid\ty\n", text)
+        self.assertIn("\tmsToken\tx\n", text)
+        self.assertNotIn("_waftokenid", text)
+        self.assertIn("cookies-update=false", cmd)
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(os.path.exists(legacy))
+
+    def test_gallerydl_log_hides_session_tokens(self):
+        self.dl.audio_only = False
+        line = "https://www.tiktok.com/api/x?msToken=abc&X-Bogus=def&a=1"
+        code, lines = self.dl._run_gallerydl([sys.executable, "-c", f"print({line!r})"])
+        self.assertEqual(lines, ["https://www.tiktok.com/api/x?msToken=***&X-Bogus=***&a=1"])
 
     def test_profile_403_gives_up_with_one_clear_message(self):
         # Bai anh va story deu bi 403: moi buoc thu het cac cach, loi chi hien 1 lan; tong cho <= 30s
@@ -420,10 +493,10 @@ class ProfileFlowTest(unittest.TestCase):
         self.assertLessEqual(sum(self.sleeps), 30)
         self.assertEqual(len(self.gdl_calls), 6)
         msg = str(ctx.exception)
-        self.assertIn("TikTok tạm chặn (403) trang cá nhân", msg)
+        self.assertIn("TikTok chặn (403) mọi cách thử; chưa tải được bài ảnh/story nào, thử lại sau.", msg)
         self.assertIn("đã thử: 1 browser=chrome: 403; 2 lấy ID tài khoản bằng yt-dlp, không mở trang cá nhân: lỗi (yt-dlp không trả secUid", msg)
         self.assertIn("3 cấu hình mặc định của gallery-dl: 403; 4 không gửi TikTok Cookie đã lưu: 403", msg)
-        self.assertEqual(msg.count("TikTok tạm chặn"), 1)
+        self.assertEqual(msg.count("TikTok chặn"), 1)
         self.assertNotIn("|", msg)
 
     def test_id_url_from_ytdlp(self):
@@ -440,8 +513,8 @@ class ProfileFlowTest(unittest.TestCase):
 
     def test_403_on_a_file_names_the_cause(self):
         err = "[download][error] HttpError: '403 Forbidden' for 'https://p16-sign-va.tiktokcdn.com/x.jpeg'"
-        with self.assertRaisesRegex(RuntimeError, r"TikTok tạm chặn \(403\), thử lại sau ít phút.*tải lại link để thử lại phần lỗi"):
-            self._download([(4, [err, "/out/linhpntt/1_01 x.jpg"])] * 2 + [(0, ["ok"])])
+        with self.assertRaisesRegex(RuntimeError, r"Chỉ tải được 1 file; TikTok chặn \(403\) phần còn lại"):
+            self._download([(4, [err, "/out/linhpntt/1_01 x.jpg"], ["1_01 x.jpg"]), (4, [err])] + [(0, ["ok"])])
         self.assertEqual(len(self.gdl_calls), 3)
 
 
