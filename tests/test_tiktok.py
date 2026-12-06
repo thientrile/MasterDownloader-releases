@@ -453,6 +453,41 @@ class ProfileFlowTest(unittest.TestCase):
         self.assertIn("Không có bài công khai nào", msg)
         self.assertNotIn("Video", msg)
 
+    def test_empty_profile_with_unknown_count_is_not_an_error(self):
+        # v1.0.5 Windows: so bai khong doc duoc (None) nhung gallery-dl tra danh sach rong va
+        # yt-dlp khong tim duoc secUid (trang nhung khong co video nao): trang khong co bai
+        empty = [self.PAGE1, f"[tiktok][warning] {self.POSTS}: could not extract any posts for this user",
+                 self.NONE_LEFT, self.NO_RESULTS]
+        no_story = "[tiktok][info] No results for https://www.tiktok.com/@linhpntt/stories"
+        self._download([(0, empty), (0, [no_story])],
+                       ydl_errors=["[tiktok:user] nabisayhiii: Unable to extract secondary user ID. If you are able"])
+        status, msg = self.progress[-1]
+        self.assertEqual(status, "100%")
+        self.assertIn("Không có bài công khai nào", msg)
+        self.assertNotIn("Video", msg)
+
+    def test_empty_list_with_posts_counted_is_still_blocked(self):
+        # TikTok bao co bai ma danh sach rong: dang chan, du yt-dlp cung khong tim duoc secUid
+        self.dl._tiktok_video_count = lambda username: 5
+        empty = [self.PAGE1, f"[tiktok][warning] {self.POSTS}: could not extract any posts for this user",
+                 self.NONE_LEFT, self.NO_RESULTS]
+        with self.assertRaises(RuntimeError) as ctx:
+            self._download([(0, empty), (0, ["ok"])],
+                           ydl_errors=["[tiktok:user] linhpntt: Unable to extract secondary user ID."])
+        self.assertIn("không trả danh sách bài", str(ctx.exception))
+        self.assertIn("Video: yt-dlp báo lỗi", str(ctx.exception))
+
+    def test_story_rescued_by_retry_says_how_many_files(self):
+        # @nabisayhiii tren Windows: moi cach deu 403 o trang story, chay lai trong tien trinh moi thi tai duoc
+        post = "https://www.tiktok.com/@linhpntt/video/7716212743572884757"
+        fail = f"[tiktok][error] {post}: Failed to extract post (HttpError: '403 Forbidden' for '{post}')"
+        nr = "[tiktok][info] No results for https://www.tiktok.com/@linhpntt/stories"
+        self._download([(0, ["ok"]), (0, [fail, nr]), (0, [fail, nr]), (0, ["ok"], ["STORY - 1.mp4"])])
+        story = next(m for _, m in self.progress if "story" in m and m.startswith("Đã tải xong TikTok"))
+        self.assertIn("1 file mới", story)
+        self.assertIn("1 bài bị 403", story)
+        self.assertEqual(self.progress[-1][0], "100%")
+
     def test_photo_post_without_formats_is_not_a_video_error(self):
         # yt-dlp that (@tiktok): bai anh bao "No video formats found!" truoc match_filter, retcode 1
         self._download([(0, ["ok"]), (0, ["ok"])],
@@ -475,7 +510,8 @@ class ProfileFlowTest(unittest.TestCase):
         stale, fresh = (os.path.join(self.tmp.name, f"cookies_{n}.txt") for n in ("old", "new"))
         for path in (stale, fresh):
             open(path, "w").close()
-        os.utime(stale, (time.time() - 7200,) * 2)
+        os.utime(stale, (time.time() - 2 * 86400,) * 2)
+        os.utime(fresh, (time.time() - 7200,) * 2)
         made = self.dl._create_temp_cookie_file("sessionid=y")
         self.addCleanup(self.dl._remove_temp_file, made)
         self.assertFalse(os.path.exists(stale))
