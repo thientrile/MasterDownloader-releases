@@ -521,6 +521,7 @@ class MainWindow(QMainWindow):
 
         self.row_mapping = {} # future/uid -> row_index (Dynamic management)
         self.failed_rows = set()
+        self.warned_rows = set()  # dong xong nhung co canh bao (vd. khong chac trang TikTok rong)
         self._log_pct_bucket = {} # row_id -> bucket cuoi cung da log (de throttle thanh tien trinh)
         # Since table rows can change index if we sort or delete, better to store an ID in the item data.
         # For simplicity in this demo, we assume append-only or carefully managed rows.
@@ -1077,8 +1078,11 @@ class MainWindow(QMainWindow):
         color = "#d4d4d4" # INFO
         if level == "ERROR":
             color = "#ff5555"
+        if level in ("ERROR", "WARNING"):
+            # Khung log mac dinh an: canh bao ma khong mo thi nguoi dung khong thay
             self.set_log_visible(True)
         if level == "SUCCESS": color = "#50fa7b"
+        if level == "WARNING": color = "#f1fa8c"
         
         html = f'<span style="color: #6272a4;">[{timestamp}]</span> <span style="font-weight:bold; color:{color};">[{level}]</span> {message}'
         self.log_output.appendHtml(html)
@@ -1363,6 +1367,7 @@ class MainWindow(QMainWindow):
 
         # Reset thanh tien trinh ve 0 + style mac dinh (truong hop tai lai)
         self.failed_rows.discard(row_id)
+        self.warned_rows.discard(row_id)
         self._log_pct_bucket.pop(row_id, None)
         bar = self.table.cellWidget(row_id, 3) if row_id < self.table.rowCount() else None
         if isinstance(bar, QProgressBar):
@@ -1436,6 +1441,12 @@ class MainWindow(QMainWindow):
         if row_id >= self.table.rowCount():
             return
 
+        if percent_str == "Warning":
+            # Xong nhung chua chac (vd. khong doc duoc so bai TikTok): khong co % nen phai log rieng
+            self.warned_rows.add(row_id)
+            self.log(f"Row {row_id} | {msg}", "WARNING")
+            return
+
         pct = self._parse_percent(percent_str)
 
         # Cap nhat thanh tien trinh that tren bang
@@ -1457,7 +1468,8 @@ class MainWindow(QMainWindow):
         if row_id in self.failed_rows:
             self.failed_rows.discard(row_id)
             return
-        self.update_status(row_id, "Hoàn tất")
+        self.update_status(row_id, "Hoàn tất (xem cảnh báo)" if row_id in self.warned_rows else "Hoàn tất")
+        self.warned_rows.discard(row_id)
         self._set_row_progress(row_id, 100)
         bar = self.table.cellWidget(row_id, 3) if row_id < self.table.rowCount() else None
         if isinstance(bar, QProgressBar):
