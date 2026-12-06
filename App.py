@@ -1079,6 +1079,7 @@ class MainWindow(QMainWindow):
             color = "#ff5555"
             self.set_log_visible(True)
         if level == "SUCCESS": color = "#50fa7b"
+        if level == "WARNING": color = "#f1fa8c"
         
         html = f'<span style="color: #6272a4;">[{timestamp}]</span> <span style="font-weight:bold; color:{color};">[{level}]</span> {message}'
         self.log_output.appendHtml(html)
@@ -1434,6 +1435,11 @@ class MainWindow(QMainWindow):
 
         # Validate row (simple check)
         if row_id >= self.table.rowCount():
+            return
+
+        if percent_str == "Warning":
+            # Xong nhung chua chac (vd. khong doc duoc so bai TikTok): khong co % nen phai log rieng
+            self.log(f"Row {row_id} | {msg}", "WARNING")
             return
 
         pct = self._parse_percent(percent_str)

@@ -453,18 +453,39 @@ class ProfileFlowTest(unittest.TestCase):
         self.assertIn("Không có bài công khai nào", msg)
         self.assertNotIn("Video", msg)
 
-    def test_empty_profile_with_unknown_count_is_not_an_error(self):
-        # v1.0.5 Windows: so bai khong doc duoc (None) nhung gallery-dl tra danh sach rong va
-        # yt-dlp khong tim duoc secUid (trang nhung khong co video nao): trang khong co bai
+    def test_empty_profile_with_unknown_count_is_unsure_not_done(self):
+        # v1.0.5 Windows: so bai khong doc duoc (None), danh sach rong, yt-dlp khong tim duoc secUid.
+        # Trang nhung bi chan cung cho ra dung cac dau hieu nay: khong nem loi nhung khong bao 100%/"Đã tải xong"
         empty = [self.PAGE1, f"[tiktok][warning] {self.POSTS}: could not extract any posts for this user",
                  self.NONE_LEFT, self.NO_RESULTS]
         no_story = "[tiktok][info] No results for https://www.tiktok.com/@linhpntt/stories"
         self._download([(0, empty), (0, [no_story])],
                        ydl_errors=["[tiktok:user] nabisayhiii: Unable to extract secondary user ID. If you are able"])
         status, msg = self.progress[-1]
-        self.assertEqual(status, "100%")
-        self.assertIn("Không có bài công khai nào", msg)
+        self.assertNotEqual(status, "100%")
+        self.assertIn("Có vẻ trang không có bài công khai", msg)
+        self.assertIn("thử lại sau", msg)
+        self.assertNotIn("Đã tải xong", msg)
         self.assertNotIn("Video", msg)
+
+    def test_unknown_count_with_other_video_error_is_still_an_error(self):
+        # Loi yt-dlp khac loi secUid: khong phai dau hieu trang rong
+        empty = [self.PAGE1, f"[tiktok][warning] {self.POSTS}: could not extract any posts for this user",
+                 self.NONE_LEFT, self.NO_RESULTS]
+        with self.assertRaises(RuntimeError) as ctx:
+            self._download([(0, empty), (0, ["ok"])],
+                           ydl_errors=["[tiktok:user] linhpntt: Unable to extract secondary user ID.",
+                                       "[TikTok] 7300: HTTP Error 403: Forbidden"])
+        self.assertIn("không trả danh sách bài", str(ctx.exception))
+
+    def test_video_count_retries_once(self):
+        found = mock.Mock()
+        found._extract_rehydration_data_user.return_value = {"videoCount": 0}
+        with mock.patch("gallery_dl.extractor.find", side_effect=[Exception("403"), found]):
+            self.assertEqual(MasterDownloader._tiktok_video_count("nabisayhiii"), 0)
+        self.sleep.assert_called_once()
+        with mock.patch("gallery_dl.extractor.find", side_effect=Exception("403")):
+            self.assertIsNone(MasterDownloader._tiktok_video_count("nabisayhiii"))
 
     def test_empty_list_with_posts_counted_is_still_blocked(self):
         # TikTok bao co bai ma danh sach rong: dang chan, du yt-dlp cung khong tim duoc secUid
@@ -485,7 +506,7 @@ class ProfileFlowTest(unittest.TestCase):
         self._download([(0, ["ok"]), (0, [fail, nr]), (0, [fail, nr]), (0, ["ok"], ["STORY - 1.mp4"])])
         story = next(m for _, m in self.progress if "story" in m and m.startswith("Đã tải xong TikTok"))
         self.assertIn("1 file mới", story)
-        self.assertIn("1 bài bị 403", story)
+        self.assertIn("1 bài bị 403 lần đầu đã chạy lại không lỗi", story)
         self.assertEqual(self.progress[-1][0], "100%")
 
     def test_photo_post_without_formats_is_not_a_video_error(self):

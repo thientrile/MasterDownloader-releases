@@ -1100,7 +1100,8 @@ class MasterDownloader:
             self._remove_temp_file(temp_cookie_path)
 
         if kind == "profile":
-            # yt-dlp chi bao loi nay khi ca trang ca nhan lan trang nhung khong cho ra video nao
+            # yt-dlp khong lay duoc secUid tu trang ca nhan lan /embed: trang 0 bai, HOAC embed bi chan/rieng tu/tat nhung.
+            # Chi la goi y (khong du de bao "khong co bai"), khong phai bang chung
             no_secuid = bool(video_errors) and all("Unable to extract secondary user ID" in str(e) for e in video_errors)
             self._download_tiktok_profile_extras(url, folder, progress_callback, video_ok=video_errors == [],
                                                  ytdl_found_no_posts=no_secuid)
@@ -1133,21 +1134,24 @@ class MasterDownloader:
         for kind, part_url in (("photos", base + "/posts"), ("stories", base + "/stories")):
             try:
                 self.download_tiktok_gallerydl(part_url, kind, output_folder=folder, progress_callback=progress_callback,
-                                               ytdl_found_no_posts=ytdl_found_no_posts)
+                                               ytdl_found_no_posts=ytdl_found_no_posts and kind == "photos")
             except RuntimeError as e:
                 # Trang khong co bai anh / story dang hien thi la binh thuong, khong phai loi
-                (notes if str(e).startswith(("Không có story", "Không có bài")) else errors).append(str(e))
-        if not video_ok and not any(n.startswith("Không có bài công khai") for n in notes):
+                (notes if str(e).startswith(("Không có story", "Không có bài", "Có vẻ")) else errors).append(str(e))
+        # "Có vẻ..." chi xay ra khi loi yt-dlp chi la loi secUid: cau do da bao nguoi dung thu lai
+        unsure = any(n.startswith("Có vẻ") for n in notes)
+        if not video_ok and not any(n.startswith(("Không có bài công khai", "Có vẻ")) for n in notes):
             errors.insert(0, "Video: yt-dlp báo lỗi, có thể chưa tải đủ (xem log)")
         if errors:
             # Bai anh va story deu mo trang ca nhan: bi chan thi 2 buoc bao cung mot loi
             raise RuntimeError(("Video đã tải; " if video_ok else "") + " | ".join(dict.fromkeys(errors)))
         msg = "Đã tải xong video, bài ảnh và story của trang cá nhân."
         if notes:
-            msg = "Đã tải xong trang cá nhân. " + " ".join(notes)
-        print(f"{Fore.GREEN}{msg}")
+            msg = ("Trang cá nhân: " if unsure else "Đã tải xong trang cá nhân. ") + " ".join(notes)
+        print(f"{Fore.YELLOW if unsure else Fore.GREEN}{msg}")
         if progress_callback:
-            progress_callback("100%", msg)
+            # Khong nem loi (trang 0 bai thi bo qua) nhung cung khong bao 100% khi chua chac
+            progress_callback("Warning" if unsure else "100%", msg)
 
     def _gallerydl_cmd(self):
         # Ban exe: sys.executable la chinh app, App.py chuyen tiep --gallery-dl sang gallery_dl
@@ -1319,8 +1323,19 @@ class MasterDownloader:
         return f"https://www.tiktok.com/@{ident}/posts"
 
     @staticmethod
-    def _tiktok_video_count(username):
+    def _tiktok_video_count(username, attempts=2):
         """So bai cong khai TikTok bao cho trang ca nhan (stats.videoCount), None khi khong doc duoc."""
+        for attempt in range(attempts):
+            # TikTok hay 403 trang ca nhan tung lan: doi chut roi thu lai mot lan
+            if attempt:
+                time.sleep(5)
+            count = MasterDownloader._tiktok_video_count_once(username)
+            if count is not None:
+                return count
+        return None
+
+    @staticmethod
+    def _tiktok_video_count_once(username):
         try:
             from gallery_dl import config, extractor
             # shortcut: goi ham noi bo cua gallery-dl (no giai duoc thu thach JS cua TikTok);
@@ -1426,7 +1441,8 @@ class MasterDownloader:
         elif code == 0 and "no results for" not in output and not self._tiktok_any_403(lines):
             msg = f"Đã tải xong TikTok {label} ({len(new_files)} file mới)."
             if retry_urls:
-                msg += f" {len(retry_urls)} bài bị 403 lần đầu đã tải lại được."
+                # Bai da co trong archive thi chay lai khong tao file moi
+                msg += f" {len(retry_urls)} bài bị 403 lần đầu đã chạy lại không lỗi."
             status = "100%"
         elif trail.startswith("đã thử") and self._tiktok_any_403(lines) and not new_files:
             # gallery-dl ghi 403 tung bai la ][error] nhung van thoat 0
@@ -1445,10 +1461,11 @@ class MasterDownloader:
             msg = "TikTok tạm chặn (403) trang cá nhân, thử lại sau ít phút."
             status = "Error"
         elif kind == "photos" and "could not extract any posts for this user" in output and (
-                (count := self._tiktok_video_count(username)) == 0
-                # So bai khong doc duoc (vd. TikTok 403 trang ca nhan o lan mo rieng nay): tin yt-dlp
-                or (count is None and ytdl_found_no_posts)):
+                (count := self._tiktok_video_count(username)) == 0 or (count is None and ytdl_found_no_posts)):
             msg = "Không có bài công khai nào trên trang cá nhân."
+            if count is None:
+                # yt-dlp cung khong thay bai, nhung trang nhung bi chan cung cho ra dung dau hieu do
+                msg = "Có vẻ trang không có bài công khai (không đọc được số bài). Nếu trang có bài, hãy thử lại sau."
             status = "Error"
         elif kind == "photos" and (list_failed or "could not extract any posts for this user" in output):
             # API danh sach loi, hoac trang dau tra rong (bi chan / trang chua co bai nao)
